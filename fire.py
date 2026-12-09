@@ -1,401 +1,110 @@
+import sys
+from collections import deque
+from pathlib import Path
 
 import cv2
 import numpy as np
 
-# ==========================================
-# 1. AYARLAR
-# ==========================================
+VIDEO_PATH = Path.home() / "OneDrive" / "Masaüstü" / "fire" / "pos" / "fire_pos4.avi"
+KARE_ARALIGI = 2  # Hareket için kaç kare geriye bakılacağı
 
-VIDEO_PATH = (
-    "C:/Users/murat/OneDrive/Masaüstü/"
-    "fire/pos/fire_pos2.avi"
-)
+# HSV sırası: renk tonu, doygunluk, parlaklık
+LOWER_FIRE, UPPER_FIRE = (0, 150, 150), (30, 255, 255)
+MOTION_THRESHOLD, MIN_AREA = 7, 75
 
-# ATES PARAMETRELERI
-LOWER_FIRE = np.array([0, 100, 150], dtype=np.uint8)
-UPPER_FIRE = np.array([35, 255, 255], dtype=np.uint8)
-
-MOTION_THRESHOLD = 15
-MIN_AREA = 20
-
-# DUMAN PARAMETRELERI
-LOWER_SMOKE = np.array([0, 0, 150], dtype=np.uint8)
-UPPER_SMOKE = np.array([179, 60, 255], dtype=np.uint8)
-
+LOWER_SMOKE, UPPER_SMOKE = (0, 0, 80), (179, 60, 125)
 SMOKE_MOTION_THRESHOLD = 8
-MIN_SMOKE_AREA_RATIO = 0.005
-MIN_SMOKE_MOTION_RATIO = 0.15
-MAX_SMOKE_GRADIENT = 100.0
+MIN_SMOKE_AREA_RATIO, MIN_SMOKE_MOTION_RATIO = 0.012, 0.20
+MAX_SMOKE_GRADIENT = 15
+KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
 
-KERNEL = cv2.getStructuringElement(
-    cv2.MORPH_ELLIPSE, (5, 5)
-)
+WINDOWS = ("1 - Sonuc", "2 - Ates Renk Maskesi", "3 - Ates Hareket Maskesi",
+           "4 - Ates Maskesi", "5 - Duman Renk Maskesi", "6 - Duman Hareket Maskesi",
+           "7 - Duman Maskesi", "8 - Birlesik Sonuc")
+RED, GREEN = (0, 0, 255), (0, 255, 0)
 
-# ==========================================
-# 2. VIDEO OKUMA
-# ==========================================
 
-video = cv2.VideoCapture(VIDEO_PATH)
+def kutu(cikti, x, y, w, h, yazi, renk):
+    cv2.rectangle(cikti, (x, y), (x + w - 1, y + h - 1), renk, 2)
+    cv2.putText(cikti, yazi, (x, max(15, y - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.4, renk, 1)
 
-if not video.isOpened():
-    print("Video acilamadi!")
-    exit()
 
-previous_gray = None
+def tespit(kare, hsv, gri, fark):
+    sonuc = kare.copy()
+    alev_renk = cv2.inRange(hsv, LOWER_FIRE, UPPER_FIRE)
+    alev_hareket = cv2.compare(fark, MOTION_THRESHOLD, cv2.CMP_GT)
+    aday = cv2.bitwise_and(alev_renk, alev_hareket)
+    _, etiket, istatistik, _ = cv2.connectedComponentsWithStats(aday, connectivity=8)
+    alev = np.zeros_like(gri)
+    for i, (x, y, w, h, alan) in enumerate(istatistik[1:], 1):
+        if alan >= MIN_AREA:
+            bolge = np.s_[y:y+h, x:x+w]
+            alev[bolge][etiket[bolge] == i] = 255
+            kutu(sonuc, x, y, w, h, f"Ates: {alan} px", RED)
 
-fps = video.get(cv2.CAP_PROP_FPS)
-delay = max(1, int(1000 / fps)) if fps > 0 else 25
-
-# ==========================================
-# 3. ANA DONGU
-# ==========================================
-
-while True:
-
-    ret, frame = video.read()
-
-    if not ret:
-        break
-
-    result = frame.copy()
-
-    height, width = frame.shape[:2]
-    total_area = height * width
-
-    min_smoke_area = max(
-        1, int(total_area * MIN_SMOKE_AREA_RATIO)
-    )
-
-    # ======================================
-    # 4. ORTAK ON ISLEME - HAFTA 5
-    # ======================================
-
-    blur = cv2.GaussianBlur(frame, (5, 5), 0)
-
-    hsv = cv2.cvtColor(blur, cv2.COLOR_BGR2HSV)
-    gray = cv2.cvtColor(blur, cv2.COLOR_BGR2GRAY)
-
-    # ======================================
-    # 5. ORTAK KARE FARKI - HAFTA 4
-    # ======================================
-
-    if previous_gray is None:
-        previous_gray = gray.copy()
-        continue
-
-    diff = cv2.absdiff(gray, previous_gray)
-
-    previous_gray = gray.copy()
-
-    # ======================================
-    # 6. ATES TESPITI
-    # ======================================
-
-    # 6.1. Renk segmentasyonu
-
-    color_mask = cv2.inRange(
-        hsv,
-        LOWER_FIRE,
-        UPPER_FIRE
-    )
-
-    # 6.2. Hareket maskesi
-
-    _, motion_mask = cv2.threshold(
-        diff,
-        MOTION_THRESHOLD,
-        255,
-        cv2.THRESH_BINARY
-    )
-
-    # 6.3. Mantiksal VE islemi
-
-    fire_mask = cv2.bitwise_and(
-        color_mask,
-        motion_mask
-    )
-
-    # 6.4. Baglantili bilesen analizi
-
-    num_labels, labels, stats, centroids = (
-        cv2.connectedComponentsWithStats(
-            fire_mask,
-            connectivity=8
-        )
-    )
-
-    fire_detected = False
-    clean_mask = np.zeros_like(fire_mask)
-
-    for i in range(1, num_labels):
-
-        x = stats[i, cv2.CC_STAT_LEFT]
-        y = stats[i, cv2.CC_STAT_TOP]
-        w = stats[i, cv2.CC_STAT_WIDTH]
-        h = stats[i, cv2.CC_STAT_HEIGHT]
-        area = stats[i, cv2.CC_STAT_AREA]
-
-        if area >= MIN_AREA:
-
-            fire_detected = True
-
-            clean_mask[labels == i] = 255
-
-            cv2.rectangle(
-                result,
-                (x, y),
-                (x + w, y + h),
-                (0, 0, 255),
-                2
-            )
-
-            cv2.putText(
-                result,
-                f"Ates: {area} px",
-                (x, max(y - 5, 15)),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.4,
-                (0, 0, 255),
-                1
-            )
-
-    # ======================================
-    # 7. DUMAN TESPITI
-    # ======================================
-
-    # 7.1. Duman renk segmentasyonu
-
-    smoke_color_mask = cv2.inRange(
-        hsv,
-        LOWER_SMOKE,
-        UPPER_SMOKE
-    )
-
-    # 7.2. Morfolojik gurultu temizleme
-
-    smoke_color_mask = cv2.morphologyEx(
-        smoke_color_mask,
-        cv2.MORPH_OPEN,
-        KERNEL
-    )
-
-    smoke_color_mask = cv2.morphologyEx(
-        smoke_color_mask,
-        cv2.MORPH_CLOSE,
-        KERNEL
-    )
-
-    # 7.3. Duman hareket maskesi
-
-    _, smoke_motion_mask = cv2.threshold(
-        diff,
-        SMOKE_MOTION_THRESHOLD,
-        255,
-        cv2.THRESH_BINARY
-    )
-
-    # 7.4. Sobel kenar analizi - HAFTA 6
-
-    sobel_x = cv2.Sobel(
-        gray, cv2.CV_32F, 1, 0, ksize=3
-    )
-
-    sobel_y = cv2.Sobel(
-        gray, cv2.CV_32F, 0, 1, ksize=3
-    )
-
-    gradient = cv2.magnitude(
-        sobel_x,
-        sobel_y
-    )
-
-    # 7.5. Baglantili bilesen analizi
-
-    smoke_num, smoke_labels, smoke_stats, _ = (
-        cv2.connectedComponentsWithStats(
-            smoke_color_mask,
-            connectivity=8
-        )
-    )
-
-    smoke_detected = False
-
-    clean_smoke_mask = np.zeros_like(
-        smoke_color_mask
-    )
-
-    for i in range(1, smoke_num):
-
-        x = smoke_stats[i, cv2.CC_STAT_LEFT]
-        y = smoke_stats[i, cv2.CC_STAT_TOP]
-        w = smoke_stats[i, cv2.CC_STAT_WIDTH]
-        h = smoke_stats[i, cv2.CC_STAT_HEIGHT]
-        area = smoke_stats[i, cv2.CC_STAT_AREA]
-
-        # Kucuk bolgeleri ele
-
-        if area < min_smoke_area:
+    duman_renk = cv2.inRange(hsv, LOWER_SMOKE, UPPER_SMOKE)
+    duman_renk = cv2.morphologyEx(duman_renk, cv2.MORPH_OPEN, KERNEL)
+    duman_renk = cv2.morphologyEx(duman_renk, cv2.MORPH_CLOSE, KERNEL)
+    duman_hareket = cv2.compare(fark, SMOKE_MOTION_THRESHOLD, cv2.CMP_GT)
+    kenar = cv2.magnitude(cv2.Sobel(gri, cv2.CV_32F, 1, 0), cv2.Sobel(gri, cv2.CV_32F, 0, 1))
+    _, etiket, istatistik, _ = cv2.connectedComponentsWithStats(duman_renk, connectivity=8)
+    duman = np.zeros_like(gri)
+    min_alan = max(1, int(gri.size * MIN_SMOKE_AREA_RATIO))
+    for i, (x, y, w, h, alan) in enumerate(istatistik[1:], 1):
+        if alan < min_alan:
             continue
+        bolge = np.s_[y:y+h, x:x+w]
+        piksel = etiket[bolge] == i
+        oran = np.count_nonzero(duman_hareket[bolge][piksel]) / alan
+        if oran >= MIN_SMOKE_MOTION_RATIO and np.median(kenar[bolge][piksel]) <= MAX_SMOKE_GRADIENT:
+            duman[bolge][piksel] = 255
+            kutu(sonuc, x, y, w, h, f"Duman: {alan} px %{100 * oran:.0f}", GREEN)
 
-        # Sadece ilgili bilesenin pikselleri
-
-        region = (
-            smoke_labels[y:y+h, x:x+w] == i
-        )
-
-        # Bolgesel hareket analizi
-
-        motion_roi = smoke_motion_mask[
-            y:y+h, x:x+w
-        ]
-
-        moving_pixels = np.count_nonzero(
-            motion_roi[region]
-        )
-
-        motion_ratio = moving_pixels / area
-
-        # Yeterli hareket yoksa ele
-
-        if motion_ratio < MIN_SMOKE_MOTION_RATIO:
-            continue
-
-        # Bolgesel Sobel analizi
-
-        gradient_roi = gradient[
-            y:y+h, x:x+w
-        ]
-
-        gradient_value = np.median(
-            gradient_roi[region]
-        )
-
-        # Keskin kenarli bolgeleri ele
-
-        if gradient_value > MAX_SMOKE_GRADIENT:
-            continue
-
-        # Tum kosullari saglayan duman adayi
-
-        smoke_detected = True
-
-        mask_roi = clean_smoke_mask[
-            y:y+h, x:x+w
-        ]
-
-        mask_roi[region] = 255
-
-        cv2.rectangle(
-            result,
-            (x, y),
-            (x + w, y + h),
-            (0, 255, 0),
-            2
-        )
-
-        cv2.putText(
-            result,
-            f"Duman: {area} px",
-            (x, max(y - 5, 15)),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.4,
-            (0, 255, 0),
-            1
-        )
-
-        cv2.putText(
-            result,
-            f"Hareket: %{motion_ratio * 100:.1f}",
-            (x, min(y + h + 15, height - 5)),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.4,
-            (0, 255, 0),
-            1
-        )
-
-    # ======================================
-    # 8. MASKELENMIS GORUNTULER
-    # ======================================
-
-    fire_output = cv2.bitwise_and(
-        frame,
-        frame,
-        mask=clean_mask
-    )
-
-    smoke_output = cv2.bitwise_and(
-        frame,
-        frame,
-        mask=clean_smoke_mask
-    )
-
-    combined_mask = cv2.bitwise_or(
-        clean_mask,
-        clean_smoke_mask
-    )
-
-    combined_output = cv2.bitwise_and(
-        frame,
-        frame,
-        mask=combined_mask
-    )
-
-    # ======================================
-    # 9. NIHAI KARAR
-    # ======================================
-
-    if fire_detected and smoke_detected:
-
-        status = "ATES VE DUMAN ADAYI"
-        color = (0, 165, 255)
-
-    elif fire_detected:
-
-        status = "ATES ADAYI"
-        color = (0, 0, 255)
-
-    elif smoke_detected:
-
-        status = "DUMAN ADAYI"
-        color = (0, 255, 0)
-
+    alev_var, duman_var = alev.any(), duman.any()
+    if alev_var and duman_var:
+        yazi, renk = "ATES VE DUMAN ADAYI", (0, 165, 255)
+    elif alev_var:
+        yazi, renk = "ATES ADAYI", RED
+    elif duman_var:
+        yazi, renk = "DUMAN ADAYI", GREEN
     else:
+        yazi, renk = "ADAY TESPIT EDILMEDI", (255, 255, 255)
+    cv2.putText(sonuc, yazi, (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.5, renk, 2)
+    birlesik = cv2.bitwise_and(kare, kare, mask=cv2.bitwise_or(alev, duman))
+    return sonuc, alev_renk, alev_hareket, alev, duman_renk, duman_hareket, duman, birlesik
 
-        status = "ADAY TESPIT EDILMEDI"
-        color = (255, 255, 255)
 
-    cv2.putText(
-        result,
-        status,
-        (10, 25),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.5,
-        color,
-        2
-    )
+def oynat(yol):
+    video = cv2.VideoCapture(str(yol))
+    if not video.isOpened():
+        raise SystemExit(f"Video açılamadı: {yol}")
+    try:
+        for i, isim in enumerate(WINDOWS):
+            satir, sutun = divmod(i, 4)
+            cv2.namedWindow(isim, cv2.WINDOW_NORMAL)
+            cv2.resizeWindow(isim, 300, 245)
+            cv2.moveWindow(isim, 10 + 320 * sutun, 10 + 300 * satir)
+        fps = video.get(cv2.CAP_PROP_FPS)
+        bekle = max(1, int(1000 / fps)) if fps > 0 else 25
+        gecmis = deque(maxlen=KARE_ARALIGI)
+        while True:
+            ok, kare = video.read()
+            if not ok:
+                break
+            yumusak = cv2.GaussianBlur(kare, (5, 5), 0)
+            gri = cv2.cvtColor(yumusak, cv2.COLOR_BGR2GRAY)
+            if gecmis:
+                hsv = cv2.cvtColor(yumusak, cv2.COLOR_BGR2HSV)
+                goruntuler = tespit(kare, hsv, gri, cv2.absdiff(gri, gecmis[0]))
+                for isim, goruntu in zip(WINDOWS, goruntuler):
+                    cv2.imshow(isim, goruntu)
+                if cv2.waitKey(bekle) & 0xFF == ord("q"):
+                    break
+            gecmis.append(gri)
+    finally:
+        video.release()
+        cv2.destroyAllWindows()
 
-    # ======================================
-    # 10. GORUNTULERI GOSTER
-    # ======================================
 
-    cv2.imshow("1 - Sonuc", result)
-
-    cv2.imshow("2 - Ates Renk Maskesi", color_mask)
-
-    cv2.imshow("3 - Ates Hareket Maskesi", motion_mask)
-
-    cv2.imshow("4 - Ates Maskesi", clean_mask)
-
-    cv2.imshow("5 - Duman Renk Maskesi", smoke_color_mask)
-
-    cv2.imshow("6 - Duman Hareket Maskesi", smoke_motion_mask)
-
-    cv2.imshow("7 - Duman Maskesi", clean_smoke_mask)
-
-    cv2.imshow("8 - Birlesik Sonuc", combined_output)
-
-    if cv2.waitKey(delay) & 0xFF == ord("q"):
-        break
-
-video.release()
-cv2.destroyAllWindows()
+if __name__ == "__main__":
+    oynat(sys.argv[1] if len(sys.argv) > 1 else VIDEO_PATH)
